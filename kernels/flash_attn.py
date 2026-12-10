@@ -6,7 +6,7 @@ import triton.language as tl
 def flash_attn_kernel(
     Q, K, V, L, Out,
     stride_qm, stride_kn, stride_vn, stride_om,
-    n_heads, d_head,
+    seq_len: tl.constexpr, d_head: tl.constexpr,
     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
 ):
     # Each program handles one 'head' of the attention
@@ -29,7 +29,7 @@ def flash_attn_kernel(
     q = tl.load(Q_ptr + rm[:, None] * d_head + rk[None, :])
 
     # Loop over Key/Value blocks (Streaming)
-    for start_n in range(0, n_heads, BLOCK_N):
+    for start_n in range(0, seq_len, BLOCK_N):
         rn = start_n + tl.arange(0, BLOCK_N)
         k = tl.load(K_ptr + rn[None, :] * d_head + rk[:, None])
         v = tl.load(V_ptr + rn[:, None] * d_head + rk[None, :])
@@ -56,3 +56,32 @@ def flash_attn_kernel(
     # Final normalization
     acc = acc / l_i[:, None]
     tl.store(Out_ptr + rm[:, None] * d_head + rk[None, :], acc.to(tl.float16))
+
+
+def flash_attn(q, k, v, BLOCK_N=64):
+    """FlashAttention-Lite: exact attention without materializing the full
+    N x N score matrix. Assumes SEQ_LEN is a power of 2 (q/k/v shape
+    (BATCH, N_HEADS, SEQ_LEN, D_HEAD)) since each program loads its full
+    query block in one shot rather than tiling over query rows as well.
+    """
+    BATCH, N_HEADS, SEQ_LEN, D_HEAD = q.shape
+    assert k.shape == q.shape and v.shape == q.shape
+
+    q = q.reshape(BATCH * N_HEADS, SEQ_LEN, D_HEAD)
+    k = k.reshape(BATCH * N_HEADS, SEQ_LEN, D_HEAD)
+    v = v.reshape(BATCH * N_HEADS, SEQ_LEN, D_HEAD)
+    out = torch.empty_like(q)
+    L = torch.empty((BATCH * N_HEADS, SEQ_LEN), device=q.device, dtype=torch.float32)
+
+    BLOCK_M = triton.next_power_of_2(SEQ_LEN)
+    BLOCK_N = min(BLOCK_N, BLOCK_M)
+    stride = SEQ_LEN * D_HEAD
+    grid = (BATCH * N_HEADS,)
+
+    flash_attn_kernel[grid](
+        q, k, v, L, out,
+        stride, stride, stride, stride,
+        SEQ_LEN, D_HEAD,
+        BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N,
+    )
+    return out.reshape(BATCH, N_HEADS, SEQ_LEN, D_HEAD)
