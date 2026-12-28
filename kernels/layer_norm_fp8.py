@@ -34,10 +34,11 @@ def layernorm_quant_kernel(
     
     y_fp8 = (y_fp32 / scale).to(tl.float8e4m3fn)
 
-    # 3. Store the FP8 data and the scale factor
+    # 3. Store the FP8 data and this row's scale factor.
+    # Each program computes its own row's scale, so every row must store it;
+    # gating this on program_id(0) == 0 would leave scales[1:] uninitialized.
     tl.store(Y_ptr + cols, y_fp8, mask=mask)
-    if tl.program_id(0) == 0: # Store the scale once for the whole tensor or per row
-        tl.store(Scale_ptr + row_idx, scale)
+    tl.store(Scale_ptr + row_idx, scale)
 
 def layernorm_fp8(x, w, b):
     M, N = x.shape
